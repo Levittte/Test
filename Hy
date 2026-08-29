@@ -1,0 +1,22 @@
+@GetMapping("/export")
+public ResponseEntity<StreamingResponseBody> exportDefects(DashboardExportMetaDTO meta) {
+    
+    String fileName = "defects_" + LocalDate.now() + ".xlsx";
+    
+    StreamingResponseBody responseBody = outputStream -> {
+        try {
+            // Данные генерируются и сразу записываются в поток
+            exportService.export(meta, outputStream);
+            outputStream.flush();
+        } catch (Exception e) {
+            log.error("Ошибка экспорта", e);
+            throw new IOException("Не удалось экспортировать данные", e);
+        }
+    };
+    
+    return ResponseEntity.ok()
+            .header(HttpHeaders.CONTENT_DISPOSITION, 
+                    "attachment; filename=\"" + fileName + "\"")
+            .contentType(MediaType.APPLICATION_OCTET_STREAM)
+            .body(responseBody);
+}
