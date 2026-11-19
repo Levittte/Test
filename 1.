@@ -1,0 +1,39 @@
+@Bean
+public SecurityWebFilterChain securityWebFilterChain(ServerHttpSecurity http,
+                                                     AuthErrorHandler authErrorHandler) {
+    return http
+        .authorizeExchange(ex -> ex.anyExchange().authenticated())
+        .exceptionHandling(ex -> ex
+            .authenticationEntryPoint(authErrorHandler)   // ServerAuthenticationEntryPoint
+            .accessDeniedHandler(authErrorHandler)        // ServerAccessDeniedHandler
+        )
+        .build();
+}
+
+@Component
+@RequiredArgsConstructor
+@Slf4j
+public class AuthErrorHandler implements AuthenticationEntryPoint, AccessDeniedHandler {
+
+    private final AuthEventPublisher eventPublisher;
+
+    @Override
+    public void commence(HttpServletRequest request, HttpServletResponse response,
+                         AuthenticationException ex) {
+        handle(request, ex, "AUTHENTICATION_FAILED");
+    }
+
+    @Override
+    public void handle(HttpServletRequest request, HttpServletResponse response,
+                       AccessDeniedException ex) {
+        handle(request, ex, "ACCESS_DENIED");
+    }
+
+    private void handle(HttpServletRequest request, Exception ex, String type) {
+        log.error("Auth error [{}] {} {}: {}", type,
+                request.getMethod(), request.getRequestURI(), ex.getMessage(), ex);
+        eventPublisher.publish(new AuthErrorEvent(
+                type, request.getRequestURI(), request.getMethod(),
+                ex.getMessage(), Instant.now()));
+    }
+}
