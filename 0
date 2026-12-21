@@ -1,0 +1,15 @@
+package ru.sbrf.pprb.classcount.business.repository;
+
+import org.jooq.Condition;
+
+public record CategoryCount(
+        String name,
+        Condition condition,
+        boolean withTransitionedFilter,
+        boolean withFiveDaysFilter,
+        boolean withOneDayFilter
+) {
+    public CategoryCount(String name, Condition condition) {
+        this(name, condition, false, false, false);
+    }
+}
