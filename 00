@@ -1,0 +1,176 @@
+package ru.sbrf.pprb.classcount.business.repository;
+
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.jooq.*;
+import org.jooq.impl.DSL;
+import org.springframework.stereotype.Repository;
+
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
+
+import static ru.sbrf.pprb.classcount.business.jooq.tables.CclAttributesCalculation.CCL_ATTRIBUTES_CALCULATION;
+import static ru.sbrf.pprb.classcount.business.jooq.tables.CclCalculationKk.CCL_CALCULATION_KK;
+import static ru.sbrf.pprb.classcount.business.jooq.tables.CclCalculationTracking.CCL_CALCULATION_TRACKING;
+import static ru.sbrf.pprb.classcount.business.jooq.tables.CclKafkaRequestInfo.CCL_KAFKA_REQUEST_INFO;
+import static ru.sbrf.pprb.classcount.business.jooq.tables.CclValuesKk.CCL_VALUES_KK;
+
+@RequiredArgsConstructor
+@Slf4j
+@Repository
+public class CalculationStatisticRepository {
+
+    private final DSLContext dsl;
+
+    // Алиасы (для использования в TableOnConditionStep)
+    private static final CclValuesKk aliasValueKK = CCL_VALUES_KK.as("value_kk");
+    private static final CclKafkaRequestInfo aliasKafkaRequestInfo = CCL_KAFKA_REQUEST_INFO.as("kafka_request_info");
+    private static final CclAttributesCalculation aliasAttributesCalculation = CCL_ATTRIBUTES_CALCULATION.as("attributes_calculation");
+    private static final CclCalculationTracking aliasCalculationTracking = CCL_CALCULATION_TRACKING.as("calculation_tracking");
+    private static final CclCalculationTracking aliasCalculationTracking2 = CCL_CALCULATION_TRACKING.as("calculation_tracking_2");
+
+    // Константы категорий
+    private static final String CREATE_ORG_CATEGORY = "Завершенные успешно автоматически - Create organization";
+    private static final String CHANGE_ORG_CATEGORY = "Завершенные успешно автоматически - Change organization";
+    private static final String MISSING_CODES_CATEGORY = "Классификация не определенна по причине: отсутствуют коды статистики";
+    private static final String INACTIVE_CODES_CATEGORY = "Классификация не определенна по причине: недействующие коды статистики";
+    private static final String ATTR_GO_MISSING_CATEGORY = "Классификация не определенна по причине: отсутствуют атрибуты ГО";
+    private static final String NOT_DOCUMENTS_CATEGORY = "Классификация не определенна по причине: отсутствуют документы для вычисления главного акционера";
+    private static final String NOT_SHAREHOLDER_CODES_CATEGORY = "Классификация не определенна по причине: отсутствуют коды статистики акционеров";
+    private static final String LIQUIDATED_CATEGORY = "Классификация не определенна по причине: организация ликвидирована";
+    private static final String GO_LIQUIDATED_CATEGORY = "Классификация не определенна по причине: ГО ликвидирована";
+    private static final String ON_VERIFICATION_CATEGORY = "Расчеты на верификации";
+    private static final String DEFERRED_LONG_MISSING_CODES_CATEGORY = "Отложенные из-за отсутствия кодов дольше 5 дней";
+    private static final String TRANSITIONED_CATEGORY = "Перешло из отложенных в другие статусы";
+    private static final String TEMPORARY_CLASSIFICATION_CATEGORY = "Перешло на временную классификацию";
+    private static final String VERIFICATION_MORE_24H_CATEGORY = "Расчетов, находящихся на верификации дольше 24 часов";
+
+    // Базовый джойн — создаётся один раз (статически), чтобы не пересоздавать в каждом запросе
+    private static final TableOnConditionStep<Record> BASE_TABLE = CCL_CALCULATION_KK
+            .leftJoin(aliasKafkaRequestInfo)
+                .on(CCL_CALCULATION_KK.ID.eq(aliasKafkaRequestInfo.CALCULATION_ID))
+            .leftJoin(aliasAttributesCalculation)
+                .on(CCL_CALCULATION_KK.ID_ATTRIBUTES.eq(aliasAttributesCalculation.ID))
+            .leftJoin(aliasValueKK)
+                .on(CCL_CALCULATION_KK.ID_RESULT_VALUE.eq(aliasValueKK.ID));
+
+    public TableOnConditionStep<Record> filledCalculationTableShort() {
+        return BASE_TABLE;
+    }
+
+    /**
+     * Получает статистику расчетов в разрезе категорий и периодов.
+     * Один SQL-запрос со всеми COUNT(CASE WHEN ...) вместо 14 отдельных запросов.
+     */
+    public List<CalculationStatisticsDto> getCalculationStatistics(LocalDateTime startPeriod,
+                                                                   LocalDateTime endPeriod) {
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime fiveDaysAgo = now.minusDays(5);
+        LocalDateTime oneDayAgo = now.minusDays(1);
+
+        List<String> epkKafkaTopics = List.of(
+                "KK.EPKORGANIZATIONCREATE.V1",
+                "KK.EPKORGANIZATIONATTRIBUTESUPDATE.V1"
+        );
+
+        // 1. Быстрый подзапрос transitionedFromDeferred: DISTINCT + EXISTS вместо GROUP BY + HAVING(COUNT DISTINCT)
+        Field<Long> calcId = aliasCalculationTracking.CALCULATION_ID;
+        Field<String> statusCode = aliasCalculationTracking.STATUS_CODE;
+
+        Select<Record1<Long>> transitionedFromDeferred = dsl.selectDistinct(calcId)
+                .from(aliasCalculationTracking)
+                .where(statusCode.eq(StatusCode.DEFERRED.getValue()))
+                .andExists(
+                        dsl.selectOne()
+                                .from(aliasCalculationTracking2)
+                                .where(aliasCalculationTracking2.CALCULATION_ID.eq(calcId))
+                                .and(aliasCalculationTracking2.STATUS_CODE.ne(StatusCode.DEFERRED.getValue()))
+                );
+
+        // 2. Упрощённое базовое условие (COALESCE вместо трёх OR с NULL)
+        Condition baseCondition = DSL.coalesce(CCL_CALCULATION_KK.PROCESS_STATUS, "")
+                .ne("stopped");
+
+        // 3. Фильтр по периоду
+        Condition periodSelected = (startPeriod != null && endPeriod != null)
+                ? CCL_CALCULATION_KK.START_DATE.between(startPeriod, endPeriod)
+                : DSL.trueCondition();
+
+        // 4. Общие предикаты
+        Condition epkTopic = aliasKafkaRequestInfo.EVENT_TOPIC.in(epkKafkaTopics);
+        Condition completed = CCL_CALCULATION_KK.STATUS_CODE.eq(StatusCode.COMPLETED.getValue());
+        Condition onVerification = CCL_CALCULATION_KK.STATUS_CODE.eq(StatusCode.ON_VERIFICATION.getValue());
+        Condition deferred = CCL_CALCULATION_KK.STATUS_CODE.eq(StatusCode.DEFERRED.getValue());
+        Condition missingStatCodes = aliasValueKK.CODE.in(18, 21, 35, 36);
+
+        // 5. Список категорий: имя + специфическое условие + флаги доп. фильтров
+        List<CategoryCount> categories = List.of(
+                new CategoryCount(CREATE_ORG_CATEGORY,
+                        completed.and(aliasKafkaRequestInfo.EVENT_TOPIC.eq("KK.EPKORGANIZATIONCREATE.V1"))),
+                new CategoryCount(CHANGE_ORG_CATEGORY,
+                        completed.and(aliasKafkaRequestInfo.EVENT_TOPIC.eq("KK.EPKORGANIZATIONATTRIBUTESUPDATE.V1"))),
+                new CategoryCount(MISSING_CODES_CATEGORY,
+                        epkTopic.and(missingStatCodes)),
+                new CategoryCount(INACTIVE_CODES_CATEGORY,
+                        epkTopic.and(aliasValueKK.CODE.eq(39))),
+                new CategoryCount(ATTR_GO_MISSING_CATEGORY,
+                        epkTopic.and(aliasValueKK.CODE.eq(31))),
+                new CategoryCount(NOT_DOCUMENTS_CATEGORY,
+                        epkTopic.and(aliasValueKK.CODE.eq(30))),
+                new CategoryCount(NOT_SHAREHOLDER_CODES_CATEGORY,
+                        epkTopic.and(aliasValueKK.CODE.eq(32))),
+                new CategoryCount(LIQUIDATED_CATEGORY,
+                        epkTopic.and(aliasValueKK.CODE.eq(34))),
+                new CategoryCount(GO_LIQUIDATED_CATEGORY,
+                        epkTopic.and(aliasValueKK.CODE.eq(33))),
+                new CategoryCount(ON_VERIFICATION_CATEGORY,
+                        onVerification.and(epkTopic)),
+                new CategoryCount(DEFERRED_LONG_MISSING_CODES_CATEGORY,
+                        deferred.and(epkTopic).and(missingStatCodes),
+                        false, true, false),
+                new CategoryCount(TRANSITIONED_CATEGORY,
+                        CCL_CALCULATION_KK.ID.in(transitionedFromDeferred),
+                        true, false, false),
+                new CategoryCount(TEMPORARY_CLASSIFICATION_CATEGORY,
+                        epkTopic.and(CCL_CALCULATION_KK.START_DATE.between(startPeriod, endPeriod))),
+                new CategoryCount(VERIFICATION_MORE_24H_CATEGORY,
+                        onVerification.and(epkTopic),
+                        false, false, true)
+        );
+
+        // 6. Собираем один SELECT: COUNT(CASE WHEN cond THEN 1 END) для каждой категории
+        List<SelectField<?>> countFields = new ArrayList<>(categories.size());
+        for (CategoryCount cat : categories) {
+            Condition cond = baseCondition.and(cat.condition());
+            if (cat.withFiveDaysFilter()) {
+                cond = cond.and(CCL_CALCULATION_KK.START_DATE.lt(fiveDaysAgo));
+            }
+            if (cat.withOneDayFilter()) {
+                cond = cond.and(CCL_CALCULATION_KK.START_DATE.lt(oneDayAgo));
+            }
+            countFields.add(DSL.count(DSL.when(cond, 1)).as("cnt_" + categories.indexOf(cat)));
+        }
+
+        SelectConditionStep<Record> query = dsl.select(countFields)
+                .from(filledCalculationTableShort())
+                .where(baseCondition)
+                .and(periodSelected);
+
+        Record record = dsl.fetchOne(query);
+        if (record == null) {
+            return List.of();
+        }
+
+        // 7. Преобразуем в DTO (порядок совпадает с порядком categories)
+        List<CalculationStatisticsDto> result = new ArrayList<>(categories.size());
+        for (int i = 0; i < categories.size(); i++) {
+            Integer count = record.get("cnt_" + i, Integer.class);
+            result.add(new CalculationStatisticsDto(
+                    categories.get(i).name(),
+                    count != null ? count : 0
+            ));
+        }
+        return result;
+    }
+}
